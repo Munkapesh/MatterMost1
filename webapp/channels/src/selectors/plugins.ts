@@ -74,6 +74,10 @@ export const getChannelHeaderMenuPluginComponents = createShallowSelector(
     },
 );
 
+export function getChannelSettingsTabs(state: GlobalState) {
+    return state.plugins.components.ChannelSettingsTab || [];
+}
+
 export const getChannelMobileHeaderPluginButtons = createSelector(
     'getChannelMobileHeaderPluginButtons',
     (state: GlobalState) => state.plugins.components.MobileChannelHeaderButton,

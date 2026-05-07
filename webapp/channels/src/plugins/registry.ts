@@ -34,8 +34,10 @@ import {reArg} from 'utils/func';
 import {registerRHSPluginPopoutListener, type PopoutListeners} from 'utils/popouts/popout_windows';
 import {generateId} from 'utils/utils';
 
+import type {ChannelSettingsTab} from 'types/plugins/channel_settings';
 import type {
     PluginsState,
+    ChannelSettingsTabComponent,
     ProductComponent,
     NeedsTeamComponent,
     PostDropdownMenuAction,
@@ -516,6 +518,40 @@ export default class PluginRegistry {
             action,
             shouldRender,
         });
+
+        return id;
+    });
+
+    /**
+     * Register a tab for the channel settings modal.
+     * The component renders in the modal content pane when its tab is selected.
+     * Visible tabs are intended to participate in channel-settings availability in later phases.
+     * The component will receive the current `channel`, `setAreThereUnsavedChanges`, and
+     * `registerSaveBarHandlers` for the host-managed SaveChangesPanel.
+     */
+    registerChannelSettingsTab = reArg([
+        'uiName',
+        'component',
+        'icon',
+        'shouldRender',
+    ], ({
+        uiName,
+        component,
+        icon,
+        shouldRender,
+    }: ChannelSettingsTab) => {
+        const id = generateId();
+
+        const registration: ChannelSettingsTabComponent = {
+            id,
+            pluginId: this.id,
+            uiName,
+            component,
+            icon,
+            shouldRender: shouldRender ?? defaultShouldRender,
+        };
+
+        dispatchPluginComponentWithData('ChannelSettingsTab', registration);
 
         return id;
     });

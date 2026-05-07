@@ -32,5 +32,25 @@
     "MobileChannelHeaderButton": {
         "desc": "Same as ChannelHeaderButton, except shown in mobile view when the screen is less than 768 pixels wide.",
         "props": {}
+    },
+    "ChannelSettingsTab": {
+        "desc": "A component-based channel settings tab surface whose component renders in the modal content pane when selected.",
+        "props": {
+            "channel": {
+                "type": { "name": "object" },
+                "required": true,
+                "desc": "The current channel"
+            },
+            "setAreThereUnsavedChanges": {
+                "type": { "name": "function" },
+                "required": false,
+                "desc": "Callback to inform the modal whether the tab has unsaved changes"
+            },
+            "registerSaveBarHandlers": {
+                "type": { "name": "function" },
+                "required": false,
+                "desc": "Registers optional { save, reset } handlers for the host SaveChangesPanel. Register handlers before reporting unsaved changes so Save and Reset can run plugin logic. The save handler may return a Promise; rejected saves keep the tab dirty and the plugin should show any user-facing error. Pass null if handlers no longer apply; the host also clears stale handlers when the active tab changes."
+            }
+        }
     }
 }
