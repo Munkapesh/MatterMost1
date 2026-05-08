@@ -1972,6 +1972,222 @@ func (s *hooksRPCServer) OnSAMLLogin(args *Z_OnSAMLLoginArgs, returns *Z_OnSAMLL
 	return nil
 }
 
+func init() {
+	hookNameToId["ChannelWillBeUpdated"] = ChannelWillBeUpdatedID
+}
+
+type Z_ChannelWillBeUpdatedArgs struct {
+	A *Context
+	B *model.Channel
+	C *model.Channel
+}
+
+type Z_ChannelWillBeUpdatedReturns struct {
+	A *model.Channel
+	B string
+}
+
+func (g *hooksRPCClient) ChannelWillBeUpdated(c *Context, newChannel, oldChannel *model.Channel) (*model.Channel, string) {
+	_args := &Z_ChannelWillBeUpdatedArgs{c, newChannel, oldChannel}
+	_returns := &Z_ChannelWillBeUpdatedReturns{}
+	if g.implemented[ChannelWillBeUpdatedID] {
+		if err := g.client.Call("Plugin.ChannelWillBeUpdated", _args, _returns); err != nil {
+			g.log.Error("RPC call ChannelWillBeUpdated to plugin failed.", mlog.Err(err))
+		}
+	}
+	return _returns.A, _returns.B
+}
+
+// ChannelWillBeUpdatedWithRPCErr returns the same values as ChannelWillBeUpdated, with an additional trailing error
+// for the RPC transport — always the LAST return slot.
+func (g *hooksRPCClient) ChannelWillBeUpdatedWithRPCErr(c *Context, newChannel, oldChannel *model.Channel) (*model.Channel, string, error) {
+	_args := &Z_ChannelWillBeUpdatedArgs{c, newChannel, oldChannel}
+	_returns := &Z_ChannelWillBeUpdatedReturns{}
+	var _err error
+	if g.implemented[ChannelWillBeUpdatedID] {
+		_err = g.client.Call("Plugin.ChannelWillBeUpdated", _args, _returns)
+		if _err != nil {
+			// Reset _returns so partial gob decoding can't leak non-zero
+			// values past a transport failure (HooksWithRPCErr contract).
+			_returns = &Z_ChannelWillBeUpdatedReturns{}
+			g.log.Debug("RPC call ChannelWillBeUpdated to plugin failed.", mlog.Err(_err))
+		}
+	}
+	return _returns.A, _returns.B, _err
+}
+
+func (s *hooksRPCServer) ChannelWillBeUpdated(args *Z_ChannelWillBeUpdatedArgs, returns *Z_ChannelWillBeUpdatedReturns) error {
+	if hook, ok := s.impl.(interface {
+		ChannelWillBeUpdated(c *Context, newChannel, oldChannel *model.Channel) (*model.Channel, string)
+	}); ok {
+		returns.A, returns.B = hook.ChannelWillBeUpdated(args.A, args.B, args.C)
+	} else {
+		return encodableError(fmt.Errorf("Hook ChannelWillBeUpdated called but not implemented."))
+	}
+	return nil
+}
+
+func init() {
+	hookNameToId["ChannelWillBeRestored"] = ChannelWillBeRestoredID
+}
+
+type Z_ChannelWillBeRestoredArgs struct {
+	A *Context
+	B *model.Channel
+}
+
+type Z_ChannelWillBeRestoredReturns struct {
+	A string
+}
+
+func (g *hooksRPCClient) ChannelWillBeRestored(c *Context, channel *model.Channel) string {
+	_args := &Z_ChannelWillBeRestoredArgs{c, channel}
+	_returns := &Z_ChannelWillBeRestoredReturns{}
+	if g.implemented[ChannelWillBeRestoredID] {
+		if err := g.client.Call("Plugin.ChannelWillBeRestored", _args, _returns); err != nil {
+			g.log.Error("RPC call ChannelWillBeRestored to plugin failed.", mlog.Err(err))
+		}
+	}
+	return _returns.A
+}
+
+// ChannelWillBeRestoredWithRPCErr returns the same values as ChannelWillBeRestored, with an additional trailing error
+// for the RPC transport — always the LAST return slot.
+func (g *hooksRPCClient) ChannelWillBeRestoredWithRPCErr(c *Context, channel *model.Channel) (string, error) {
+	_args := &Z_ChannelWillBeRestoredArgs{c, channel}
+	_returns := &Z_ChannelWillBeRestoredReturns{}
+	var _err error
+	if g.implemented[ChannelWillBeRestoredID] {
+		_err = g.client.Call("Plugin.ChannelWillBeRestored", _args, _returns)
+		if _err != nil {
+			// Reset _returns so partial gob decoding can't leak non-zero
+			// values past a transport failure (HooksWithRPCErr contract).
+			_returns = &Z_ChannelWillBeRestoredReturns{}
+			g.log.Debug("RPC call ChannelWillBeRestored to plugin failed.", mlog.Err(_err))
+		}
+	}
+	return _returns.A, _err
+}
+
+func (s *hooksRPCServer) ChannelWillBeRestored(args *Z_ChannelWillBeRestoredArgs, returns *Z_ChannelWillBeRestoredReturns) error {
+	if hook, ok := s.impl.(interface {
+		ChannelWillBeRestored(c *Context, channel *model.Channel) string
+	}); ok {
+		returns.A = hook.ChannelWillBeRestored(args.A, args.B)
+	} else {
+		return encodableError(fmt.Errorf("Hook ChannelWillBeRestored called but not implemented."))
+	}
+	return nil
+}
+
+func init() {
+	hookNameToId["ScheduledPostWillBeCreated"] = ScheduledPostWillBeCreatedID
+}
+
+type Z_ScheduledPostWillBeCreatedArgs struct {
+	A *Context
+	B *model.ScheduledPost
+}
+
+type Z_ScheduledPostWillBeCreatedReturns struct {
+	A *model.ScheduledPost
+	B string
+}
+
+func (g *hooksRPCClient) ScheduledPostWillBeCreated(c *Context, scheduledPost *model.ScheduledPost) (*model.ScheduledPost, string) {
+	_args := &Z_ScheduledPostWillBeCreatedArgs{c, scheduledPost}
+	_returns := &Z_ScheduledPostWillBeCreatedReturns{}
+	if g.implemented[ScheduledPostWillBeCreatedID] {
+		if err := g.client.Call("Plugin.ScheduledPostWillBeCreated", _args, _returns); err != nil {
+			g.log.Error("RPC call ScheduledPostWillBeCreated to plugin failed.", mlog.Err(err))
+		}
+	}
+	return _returns.A, _returns.B
+}
+
+// ScheduledPostWillBeCreatedWithRPCErr returns the same values as ScheduledPostWillBeCreated, with an additional trailing error
+// for the RPC transport — always the LAST return slot.
+func (g *hooksRPCClient) ScheduledPostWillBeCreatedWithRPCErr(c *Context, scheduledPost *model.ScheduledPost) (*model.ScheduledPost, string, error) {
+	_args := &Z_ScheduledPostWillBeCreatedArgs{c, scheduledPost}
+	_returns := &Z_ScheduledPostWillBeCreatedReturns{}
+	var _err error
+	if g.implemented[ScheduledPostWillBeCreatedID] {
+		_err = g.client.Call("Plugin.ScheduledPostWillBeCreated", _args, _returns)
+		if _err != nil {
+			// Reset _returns so partial gob decoding can't leak non-zero
+			// values past a transport failure (HooksWithRPCErr contract).
+			_returns = &Z_ScheduledPostWillBeCreatedReturns{}
+			g.log.Debug("RPC call ScheduledPostWillBeCreated to plugin failed.", mlog.Err(_err))
+		}
+	}
+	return _returns.A, _returns.B, _err
+}
+
+func (s *hooksRPCServer) ScheduledPostWillBeCreated(args *Z_ScheduledPostWillBeCreatedArgs, returns *Z_ScheduledPostWillBeCreatedReturns) error {
+	if hook, ok := s.impl.(interface {
+		ScheduledPostWillBeCreated(c *Context, scheduledPost *model.ScheduledPost) (*model.ScheduledPost, string)
+	}); ok {
+		returns.A, returns.B = hook.ScheduledPostWillBeCreated(args.A, args.B)
+	} else {
+		return encodableError(fmt.Errorf("Hook ScheduledPostWillBeCreated called but not implemented."))
+	}
+	return nil
+}
+
+func init() {
+	hookNameToId["DraftWillBeUpserted"] = DraftWillBeUpsertedID
+}
+
+type Z_DraftWillBeUpsertedArgs struct {
+	A *Context
+	B *model.Draft
+}
+
+type Z_DraftWillBeUpsertedReturns struct {
+	A *model.Draft
+	B string
+}
+
+func (g *hooksRPCClient) DraftWillBeUpserted(c *Context, draft *model.Draft) (*model.Draft, string) {
+	_args := &Z_DraftWillBeUpsertedArgs{c, draft}
+	_returns := &Z_DraftWillBeUpsertedReturns{}
+	if g.implemented[DraftWillBeUpsertedID] {
+		if err := g.client.Call("Plugin.DraftWillBeUpserted", _args, _returns); err != nil {
+			g.log.Error("RPC call DraftWillBeUpserted to plugin failed.", mlog.Err(err))
+		}
+	}
+	return _returns.A, _returns.B
+}
+
+// DraftWillBeUpsertedWithRPCErr returns the same values as DraftWillBeUpserted, with an additional trailing error
+// for the RPC transport — always the LAST return slot.
+func (g *hooksRPCClient) DraftWillBeUpsertedWithRPCErr(c *Context, draft *model.Draft) (*model.Draft, string, error) {
+	_args := &Z_DraftWillBeUpsertedArgs{c, draft}
+	_returns := &Z_DraftWillBeUpsertedReturns{}
+	var _err error
+	if g.implemented[DraftWillBeUpsertedID] {
+		_err = g.client.Call("Plugin.DraftWillBeUpserted", _args, _returns)
+		if _err != nil {
+			// Reset _returns so partial gob decoding can't leak non-zero
+			// values past a transport failure (HooksWithRPCErr contract).
+			_returns = &Z_DraftWillBeUpsertedReturns{}
+			g.log.Debug("RPC call DraftWillBeUpserted to plugin failed.", mlog.Err(_err))
+		}
+	}
+	return _returns.A, _returns.B, _err
+}
+
+func (s *hooksRPCServer) DraftWillBeUpserted(args *Z_DraftWillBeUpsertedArgs, returns *Z_DraftWillBeUpsertedReturns) error {
+	if hook, ok := s.impl.(interface {
+		DraftWillBeUpserted(c *Context, draft *model.Draft) (*model.Draft, string)
+	}); ok {
+		returns.A, returns.B = hook.DraftWillBeUpserted(args.A, args.B)
+	} else {
+		return encodableError(fmt.Errorf("Hook DraftWillBeUpserted called but not implemented."))
+	}
+	return nil
+}
+
 // HooksWithRPCErr provides a WithRPCErr variant for every generated hook. The last error return
 // is always the RPC transport error — if non-nil, the plugin's other return values are zero. For
 // hooks whose base signature already returns error, the tuple is (originalReturns..., rpcErr)
@@ -2056,6 +2272,14 @@ type HooksWithRPCErr interface {
 	GenerateSupportDataWithRPCErr(c *Context) ([]*model.FileData, error, error)
 
 	OnSAMLLoginWithRPCErr(c *Context, user *model.User, assertion *saml2.AssertionInfo) (error, error)
+
+	ChannelWillBeUpdatedWithRPCErr(c *Context, newChannel, oldChannel *model.Channel) (*model.Channel, string, error)
+
+	ChannelWillBeRestoredWithRPCErr(c *Context, channel *model.Channel) (string, error)
+
+	ScheduledPostWillBeCreatedWithRPCErr(c *Context, scheduledPost *model.ScheduledPost) (*model.ScheduledPost, string, error)
+
+	DraftWillBeUpsertedWithRPCErr(c *Context, draft *model.Draft) (*model.Draft, string, error)
 }
 
 type Z_RegisterCommandArgs struct {
