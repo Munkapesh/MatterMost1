@@ -13,6 +13,7 @@ import type {UserPropertyField} from '@mattermost/types/properties';
 
 import type {ActionResult} from 'mattermost-redux/types/actions';
 
+import SimulateAccessModal from 'components/admin_console/access_control/modals/simulate_access/simulate_access_modal';
 import BlockableLink from 'components/admin_console/blockable_link';
 import Card from 'components/card/card';
 import TitleAndButtonCardHeader from 'components/card/title_and_button_card_header/title_and_button_card_header';
@@ -34,8 +35,8 @@ import './permission_policy_details.scss';
 const roleMessages = defineMessages({
     guestLabel: {id: 'admin.permission_policies.role.system_guest.label', defaultMessage: 'Guest users'},
     guestDescription: {id: 'admin.permission_policies.role.system_guest.description', defaultMessage: 'Applies only to guest users'},
-    memberLabel: {id: 'admin.permission_policies.role.system_user.label', defaultMessage: 'Members and system administrators'},
-    memberDescription: {id: 'admin.permission_policies.role.system_user.description', defaultMessage: 'Applies to regular members and administrators'},
+    memberLabel: {id: 'admin.permission_policies.role.system_user.label', defaultMessage: 'Members'},
+    memberDescription: {id: 'admin.permission_policies.role.system_user.description', defaultMessage: 'Applies to regular members. System administrators also fall back to this rule if no admin-specific policy with the same permissions exists.'},
     adminLabel: {id: 'admin.permission_policies.role.system_admin.label', defaultMessage: 'System administrators'},
     adminDescription: {id: 'admin.permission_policies.role.system_admin.description', defaultMessage: 'Applies only to system administrators'},
     selectRole: {id: 'admin.permission_policies.role.select', defaultMessage: 'Select a role'},
@@ -125,6 +126,7 @@ function PermissionPolicyDetails({
     const [attributesLoaded, setAttributesLoaded] = useState(false);
     const [showDeleteConfirmationModal, setShowDeleteConfirmationModal] = useState(false);
     const [pageLoaded, setPageLoaded] = useState(false);
+    const [showTest, setShowTest] = useState(false);
 
     const {formatMessage} = useIntl();
     const abacActions = useChannelAccessControlActions();
@@ -543,6 +545,25 @@ function PermissionPolicyDetails({
                                                 attribute: attr.name,
                                                 values: [],
                                             }))}
+
+                                            // Both editor modes route the test
+                                            // button through SimulateAccessModal:
+                                            // the legacy TestResultsModal only
+                                            // searched users that match the
+                                            // expression, which doesn't surface
+                                            // upper-scoped denies that the
+                                            // permission-policy author needs to
+                                            // see. The label is also re-tagged to
+                                            // "Simulate rules" since the modal
+                                            // simulates the full rule set, not a
+                                            // single expression.
+                                            onTestClick={() => setShowTest(true)}
+                                            testButtonLabel={
+                                                <FormattedMessage
+                                                    id='admin.permission_policies.editor.simulate_rules'
+                                                    defaultMessage='Simulate rules'
+                                                />
+                                            }
                                         />
                                     ) : (
                                         <TableEditor
@@ -559,6 +580,13 @@ function PermissionPolicyDetails({
                                             }}
                                             enableUserManagedAttributes={accessControlSettings.EnableUserManagedAttributes}
                                             actions={abacActions}
+                                            onTestClick={() => setShowTest(true)}
+                                            testButtonLabel={
+                                                <FormattedMessage
+                                                    id='admin.permission_policies.editor.simulate_rules'
+                                                    defaultMessage='Simulate rules'
+                                                />
+                                            }
                                         />
                                     )}
                                 </Card.Body>
@@ -727,6 +755,28 @@ function PermissionPolicyDetails({
                                 defaultMessage='Are you sure you want to delete this policy? This action cannot be undone.'
                             />
                         </GenericModal>
+                    )}
+
+                    {showTest && (
+                        <SimulateAccessModal
+                            onExited={() => setShowTest(false)}
+                            policy={{
+                                id: policyId || '',
+                                name: policyName,
+                                type: 'permission',
+                                roles: [selectedRole],
+                                rules: buildRulesWithActions(expression, selectedPermissions),
+                            }}
+                            actions={selectedPermissions}
+                            ruleName={policyName}
+                            actionLabels={{
+                                upload_file_attachment: formatMessage(permissionMessages.uploadLabel),
+                                download_file_attachment: formatMessage(permissionMessages.downloadLabel),
+                            }}
+                            targetRole={selectedRole}
+                            targetScope='system'
+                            accessControlFields={autocompleteResult}
+                        />
                     )}
 
                     <div className='admin-console-save'>

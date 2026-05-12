@@ -1520,7 +1520,14 @@ func (a *App) FilterFilesByChannelPermissions(rctx request.CTX, fileList *model.
 		}
 	}
 
-	abacSubject := a.buildFileDownloadSubject(rctx, userID)
+	abacSubject, abacSubjectErr := a.buildFileDownloadSubject(rctx, userID)
+	if abacSubjectErr != nil {
+		// Fail closed: a transient subject-build failure must not silently
+		// allow files through. Surface the error to the caller — the
+		// search returns 5xx instead of leaking files past a policy that
+		// would have denied them.
+		return false, abacSubjectErr
+	}
 
 	channelPermission := make(map[string]bool)
 	filteredFiles := make(map[string]*model.FileInfo)
@@ -1559,18 +1566,28 @@ func (a *App) FilterFilesByChannelPermissions(rctx request.CTX, fileList *model.
 	return allFilesHaveMembership, nil
 }
 
-// buildFileDownloadSubject returns a fully populated ABAC Subject for the user
-// when ABAC is active, or nil when ABAC is not configured / not enabled.
-func (a *App) buildFileDownloadSubject(rctx request.CTX, userID string) *model.Subject {
+// buildFileDownloadSubject returns a fully populated ABAC Subject for the
+// user when ABAC is active. The error return distinguishes the two
+// failure modes that used to share `nil`:
+//   - (nil, nil): ABAC isn't configured/enabled; the file download path
+//     is allowed without further checks.
+//   - (subject, nil): ABAC is active; caller should evaluate.
+//   - (nil, err): a transient lookup failure (GetUser /
+//     BuildAccessControlSubject). The caller MUST treat this as a
+//     denial; the previous behaviour returned `nil` here too which
+//     `hasFileDownloadPermission` interpreted as "ABAC disabled,
+//     allow" — i.e. a transient DB blip silently bypassed
+//     download_file_attachment policies.
+func (a *App) buildFileDownloadSubject(rctx request.CTX, userID string) (*model.Subject, *model.AppError) {
 	acs := a.Srv().Channels().AccessControl
 	if acs == nil {
-		return nil
+		return nil, nil
 	}
 	if !*a.Config().AccessControlSettings.EnableAttributeBasedAccessControl {
-		return nil
+		return nil, nil
 	}
 	if !a.Config().FeatureFlags.PermissionPolicies {
-		return nil
+		return nil, nil
 	}
 
 	user, err := a.GetUser(userID)
@@ -1579,17 +1596,48 @@ func (a *App) buildFileDownloadSubject(rctx request.CTX, userID string) *model.S
 			mlog.String("user_id", userID),
 			mlog.Err(err),
 		)
-		return nil
+		return nil, err
 	}
 
-	subject, appErr := a.BuildAccessControlSubject(rctx, userID, user.Roles)
+	// channelID is intentionally empty here: the subject is reused across many
+	// channels in the file-search loop. hasFileDownloadPermission attaches the
+	// channel-scoped role per-evaluation via attachChannelScopedRole.
+	subject, appErr := a.BuildAccessControlSubject(rctx, userID, user.Roles, "")
 	if appErr != nil {
 		rctx.Logger().Warn("Failed to build ABAC subject for file search filtering",
 			mlog.String("user_id", userID),
 			mlog.Err(appErr),
 		)
-		return nil
+		return nil, appErr
 	}
+	return subject, nil
+}
+
+// attachChannelScopedRole returns a copy of the subject with the channel-scoped
+// ScopedRole entry replaced for the given channelID. It's used in hot paths
+// where the same per-user Subject is reused across many channels — Subject
+// is taken by value and SetScopedRole always allocates a fresh ScopedRoles
+// backing array, so the caller's cached Subject is not mutated.
+//
+// Errors from GetSubjectChannelRole (e.g. transient channel-member store
+// failures) are surfaced as a structured warn log; the channel-scope role
+// is then left empty. This is safe to keep as a soft failure because the
+// resource-policy evaluator now fails secure on a missing channel role
+// when the policy governs the requested action (PolicyGovernsAction in
+// the engine cache). Without that downstream guard, swallowing the error
+// here would let a DB blip turn into an ABAC bypass — the log surface is
+// kept so operators can still detect the underlying infra issue.
+func (a *App) attachChannelScopedRole(rctx request.CTX, subject model.Subject, userID, channelID string) model.Subject {
+	channelRole, appErr := a.GetSubjectChannelRole(rctx, userID, channelID)
+	if appErr != nil {
+		rctx.Logger().Warn(
+			"Failed to resolve channel-scoped role for ABAC subject; treating as no channel role (resource-lane fail-secure will apply when the policy governs the action)",
+			mlog.String("user_id", userID),
+			mlog.String("channel_id", channelID),
+			mlog.Err(appErr),
+		)
+	}
+	subject.SetScopedRole(model.AccessControlSubjectScopeChannel, channelRole)
 	return subject
 }
 
@@ -1606,8 +1654,9 @@ func (a *App) hasFileDownloadPermission(rctx request.CTX, userID string, channel
 		return true
 	}
 
+	subjectForChannel := a.attachChannelScopedRole(rctx, *subject, userID, channelID)
 	decision, evalErr := acs.AccessEvaluation(rctx, model.AccessRequest{
-		Subject:  *subject,
+		Subject:  subjectForChannel,
 		Resource: model.Resource{Type: model.AccessControlPolicyTypeChannel, ID: channelID},
 		Action:   model.AccessControlPolicyActionDownloadFileAttachment,
 	})

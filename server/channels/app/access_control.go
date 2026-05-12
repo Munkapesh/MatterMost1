@@ -8,12 +8,14 @@ import (
 	"errors"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/mattermost/mattermost/server/public/model"
 	"github.com/mattermost/mattermost/server/public/shared/mlog"
 	"github.com/mattermost/mattermost/server/public/shared/request"
 	"github.com/mattermost/mattermost/server/v8/channels/store"
+	"github.com/mattermost/mattermost/server/v8/einterfaces"
 )
 
 const attributeViewRefreshInterval = 30 * time.Second
@@ -186,6 +188,356 @@ func (a *App) TestExpression(rctx request.CTX, expression string, opts model.Sub
 	}
 
 	return res, count, nil
+}
+
+// SimulateAccessControlPolicyForUsers proxies to the enterprise PDP
+// service so the /cel/simulate_users handler can preview how a draft
+// policy would resolve for an explicit set of users. The caller picks
+// users (with optional per-user session attribute overrides); the
+// response carries per-user, per-action decisions with blame attribution.
+//
+// Post-processing happens in two stages before the response leaves the
+// server:
+//
+//  1. enrichBlameForDraftScope inspects every blame entry. Same-scope
+//     entries (this_rule / sibling_rule / sibling_saved against the
+//     draft, or system_permission entries whose blamed policy shares the
+//     draft's scope) gain the failing rule's CEL Expression so the picker
+//     can render an evaluation trace. system_permission entries that turn
+//     out to be at the draft's scope are reclassified to peer_policy.
+//     Truly upper-scoped entries (system_permission with a different
+//     scope, channel_policy) are deliberately left expression-less so
+//     the UI cannot leak the contents of a policy outside the editing
+//     scope.
+//  2. filterResponseToEditingRuleScope (only when EvaluationScope ==
+//     "this_rule") is a defensive backstop that strips any non-editing-
+//     rule blame entries that may have leaked through despite the
+//     simulator restricting contributions to the editing rule. The
+//     simulator side does the heavy lifting (skipping sibling rules and
+//     system permission policies entirely); this filter drops anything
+//     that isn't a draft-side blame on the editing rule and flips
+//     orphaned denies back to allow.
+//
+// Returns NotImplemented when the access control service is unavailable
+// (no enterprise license / ABAC disabled).
+func (a *App) SimulateAccessControlPolicyForUsers(rctx request.CTX, params model.PolicySimulationByUsersParams) (*model.PolicySimulationResponse, *model.AppError) {
+	acs := a.Srv().ch.AccessControl
+	if acs == nil {
+		return nil, model.NewAppError("SimulateAccessControlPolicyForUsers", "app.pap.simulate.unavailable", nil, "Policy Administration Point is not initialized", http.StatusNotImplemented)
+	}
+
+	resp, appErr := acs.SimulatePolicyForUsers(rctx, params)
+	if appErr != nil {
+		return nil, appErr
+	}
+
+	if resp != nil {
+		enrichBlameForDraftScope(rctx, acs, params.Policy, resp)
+		if isThisRuleScope(params.EvaluationScope) {
+			filterResponseToEditingRuleScope(resp, params.RuleName)
+		}
+	}
+
+	return resp, nil
+}
+
+// ValidatePolicySimulationUsersInScope ensures every user listed for a delegated
+// (non-system-admin) simulation belongs to the channel when channel_id is set,
+// otherwise to the team when team_id is set. Call only after the caller has
+// passed authorizeSimulatePolicy.
+func (a *App) ValidatePolicySimulationUsersInScope(rctx request.CTX, teamID, channelID string, users []model.PolicySimulationUserOverride) *model.AppError {
+	if channelID != "" {
+		if !model.IsValidId(channelID) {
+			return model.NewAppError("ValidatePolicySimulationUsersInScope", "api.context.invalid_param.app_error", map[string]any{"Name": "channel_id"}, "", http.StatusBadRequest)
+		}
+		for _, u := range users {
+			if u.UserID == "" || !model.IsValidId(u.UserID) {
+				return model.NewAppError("ValidatePolicySimulationUsersInScope", "api.context.invalid_param.app_error", map[string]any{"Name": "user_id"}, "", http.StatusBadRequest)
+			}
+			if _, err := a.Srv().Store().Channel().GetMember(rctx, channelID, u.UserID); err != nil {
+				var nfErr *store.ErrNotFound
+				if errors.As(err, &nfErr) {
+					return model.NewAppError("ValidatePolicySimulationUsersInScope", "api.access_control_policy.simulate.users_out_of_scope.app_error", nil, "user_id="+u.UserID, http.StatusForbidden)
+				}
+				return model.NewAppError("ValidatePolicySimulationUsersInScope", "app.channel.get_member.app_error", nil, "", http.StatusInternalServerError).Wrap(err)
+			}
+		}
+		return nil
+	}
+	if teamID != "" {
+		if !model.IsValidId(teamID) {
+			return model.NewAppError("ValidatePolicySimulationUsersInScope", "api.context.invalid_param.app_error", map[string]any{"Name": "team_id"}, "", http.StatusBadRequest)
+		}
+		for _, u := range users {
+			if u.UserID == "" || !model.IsValidId(u.UserID) {
+				return model.NewAppError("ValidatePolicySimulationUsersInScope", "api.context.invalid_param.app_error", map[string]any{"Name": "user_id"}, "", http.StatusBadRequest)
+			}
+			if _, appErr := a.GetTeamMember(rctx, teamID, u.UserID); appErr != nil {
+				if appErr.StatusCode == http.StatusNotFound {
+					return model.NewAppError("ValidatePolicySimulationUsersInScope", "api.access_control_policy.simulate.users_out_of_scope.app_error", nil, "user_id="+u.UserID, http.StatusForbidden)
+				}
+				return appErr
+			}
+		}
+	}
+	return nil
+}
+
+// isThisRuleScope returns true when the simulator should run in
+// "this rule only" mode. Empty defaults to this_rule for backward
+// compatibility with older clients that don't set EvaluationScope.
+func isThisRuleScope(scope string) bool {
+	return scope == "" || scope == model.PolicyEvaluationScopeThisRule
+}
+
+// enrichBlameForDraftScope walks the simulator response and:
+//   - copies the failing rule's expression into draft-side blame entries
+//     (this_rule / sibling_rule / sibling_saved) using params.Policy.Rules
+//     as the source — only if the simulator hasn't already populated it.
+//   - reclassifies system_permission blame entries whose blamed policy
+//     lives at the SAME scope as the draft (same Type and same Imports
+//     parent set) to peer_policy, populating the failing rule's
+//     expression in from the blamed policy's Rules when the simulator
+//     left it empty. acs.GetPolicy is consulted once per unique
+//     policy_id and cached for the request.
+//   - **defensively strips Expression and EvaluationTree from blame
+//     entries whose final source is truly upper-scoped**
+//     (system_permission, channel_policy). The simulator may attach
+//     these fields unconditionally for ergonomics; the privacy
+//     boundary is enforced here so the UI never receives the contents
+//     of a policy outside the editing scope.
+func enrichBlameForDraftScope(rctx request.CTX, acs einterfaces.AccessControlServiceInterface, draft *model.AccessControlPolicy, resp *model.PolicySimulationResponse) {
+	if resp == nil || draft == nil {
+		return
+	}
+	draftRules := buildRulesIndex(draft)
+	cache := map[string]*model.AccessControlPolicy{}
+
+	enrichDecisions := func(decisions map[string]model.PolicySimulationActionDecision) {
+		for action, dec := range decisions {
+			for j := range dec.Blame {
+				enrichBlameEntry(rctx, acs, draft, draftRules, cache, &dec.Blame[j])
+			}
+			decisions[action] = dec
+		}
+	}
+
+	for i := range resp.Results {
+		enrichDecisions(resp.Results[i].Decisions)
+		for k := range resp.Results[i].Sessions {
+			enrichDecisions(resp.Results[i].Sessions[k].Decisions)
+		}
+	}
+}
+
+func enrichBlameEntry(rctx request.CTX, acs einterfaces.AccessControlServiceInterface, draft *model.AccessControlPolicy, draftRules map[string]string, cache map[string]*model.AccessControlPolicy, blame *model.PolicySimulationBlame) {
+	if blame == nil {
+		return
+	}
+	switch blame.Source {
+	case model.PolicySimulationBlameSourceThisRule,
+		model.PolicySimulationBlameSourceSiblingRule,
+		model.PolicySimulationBlameSourceSiblingSaved:
+		// Same-scope draft blame: backfill expression if the simulator
+		// didn't pre-populate it.
+		if blame.Expression == "" {
+			if expr, ok := draftRules[blame.RuleName]; ok {
+				blame.Expression = expr
+			}
+		}
+	case model.PolicySimulationBlameSourceSystemPermission:
+		// Peer-vs-upper distinction lives here: load the blamed
+		// policy, compare scope to the draft, and either reclassify
+		// (peer_policy with expression preserved/backfilled) or strip
+		// the leaked details.
+		if blame.PolicyID == "" {
+			stripUpperScopedFields(blame)
+			return
+		}
+		blamed, cached := cache[blame.PolicyID]
+		if !cached {
+			policy, appErr := acs.GetPolicy(rctx, blame.PolicyID)
+			if appErr != nil {
+				policy = nil
+			}
+			cache[blame.PolicyID] = policy
+			blamed = policy
+		}
+		if blamed == nil || !samePeerScope(draft, blamed) {
+			stripUpperScopedFields(blame)
+			return
+		}
+		blame.Source = model.PolicySimulationBlameSourcePeerPolicy
+		if blame.Expression == "" {
+			for _, r := range blamed.Rules {
+				if r.Name == blame.RuleName {
+					blame.Expression = r.Expression
+					break
+				}
+			}
+		}
+	case model.PolicySimulationBlameSourceChannelPolicy:
+		// channel_policy is always upper-scoped from a draft's view —
+		// the parent or an inherited resource policy. Strip
+		// expression / tree details so the UI keeps the chip opaque.
+		stripUpperScopedFields(blame)
+	}
+}
+
+// stripUpperScopedFields clears the fields that would leak the contents
+// of an out-of-scope policy if the simulator attached them. Called
+// whenever a blame entry's final source is determined to live above
+// the editing scope.
+//
+// MergedRules is stripped alongside Expression / EvaluationTree:
+// the per-rule list lets the picker number sub-rules of the
+// contributing policy, which would amount to enumerating that
+// policy's authored rules — exactly what the privacy boundary is
+// supposed to hide. The simulator may have attached MergedRules
+// unconditionally for ergonomics; we drop it here once the source is
+// known to live above the editing scope.
+func stripUpperScopedFields(blame *model.PolicySimulationBlame) {
+	blame.Expression = ""
+	blame.EvaluationTree = nil
+	blame.MergedRules = nil
+}
+
+// buildRulesIndex maps rule_name -> CEL expression for a policy. Rules
+// without a name (legacy v0.3 membership rules) are skipped because the
+// blame entries reference rules by name — anonymous rules would never
+// match.
+func buildRulesIndex(policy *model.AccessControlPolicy) map[string]string {
+	if policy == nil {
+		return nil
+	}
+	out := make(map[string]string, len(policy.Rules))
+	for _, r := range policy.Rules {
+		if r.Name == "" {
+			continue
+		}
+		out[r.Name] = r.Expression
+	}
+	return out
+}
+
+// samePeerScope reports whether two policies live at the same scope.
+// Policies are peers when they share the same Type, the same Scope +
+// ScopeID (so a team-scoped permission policy is never treated as a
+// peer of a system-scoped one with the same imports), and the same
+// parent imports set (order-insensitive). Two policies with no Imports
+// (top-level system policies) count as peers of one another. A policy
+// and its parent are NOT peers — the parent has a smaller / different
+// imports set.
+func samePeerScope(a, b *model.AccessControlPolicy) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	if a.Type != b.Type {
+		return false
+	}
+	if a.Scope != b.Scope || a.ScopeID != b.ScopeID {
+		return false
+	}
+	return importsEqual(a.Imports, b.Imports)
+}
+
+func importsEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	if len(a) == 0 {
+		return true
+	}
+	aa := append([]string(nil), a...)
+	bb := append([]string(nil), b...)
+	slices.Sort(aa)
+	slices.Sort(bb)
+	for i := range aa {
+		if aa[i] != bb[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// filterResponseToEditingRuleScope is the defensive post-process for the
+// "this rule only" evaluation scope. The simulator already restricts
+// contributions to just the editing rule (no sibling rules, no system
+// permission policies, no peer policies), so in practice this function
+// only runs over an already-clean response. It exists to backstop
+// any blame entry that leaked through, drop anything that isn't a
+// draft-side entry on the editing rule, and flip orphaned denies back
+// to allow.
+//
+// editingRuleName is the rule the author is currently simulating; when
+// non-empty, only this_rule blame entries that explicitly target that
+// rule survive. When empty (e.g. an unnamed draft rule) the filter
+// drops everything except this_rule, sibling_saved, and
+// no_applicable_policy regardless of the rule_name field — sibling
+// rules in the same policy are never kept in this mode.
+func filterResponseToEditingRuleScope(resp *model.PolicySimulationResponse, editingRuleName string) {
+	for i := range resp.Results {
+		resp.Results[i].Decisions = filterDecisionsToEditingRuleScope(resp.Results[i].Decisions, editingRuleName)
+		for j := range resp.Results[i].Sessions {
+			resp.Results[i].Sessions[j].Decisions = filterDecisionsToEditingRuleScope(resp.Results[i].Sessions[j].Decisions, editingRuleName)
+		}
+	}
+}
+
+func filterDecisionsToEditingRuleScope(decisions map[string]model.PolicySimulationActionDecision, editingRuleName string) map[string]model.PolicySimulationActionDecision {
+	if len(decisions) == 0 {
+		return decisions
+	}
+	for action, dec := range decisions {
+		filtered := filterBlameToEditingRuleScope(dec.Blame, editingRuleName)
+		if !dec.Decision && len(filtered) == 0 {
+			// The deny had no editing-rule cause — flip to allow so
+			// the picker accurately reports "this rule alone would
+			// have allowed this user."
+			dec.Decision = true
+			dec.Blame = nil
+		} else {
+			dec.Blame = filtered
+		}
+		decisions[action] = dec
+	}
+	return decisions
+}
+
+// editingRuleBlameSources lists the blame sources that originate inside
+// the editing rule itself (or are synthetic markers about how the rule
+// applies). Anything else — peer_policy (same scope, different policy),
+// system_permission, channel_policy, and even sibling_rule (same policy,
+// different rule) — is dropped when the caller asks for "this rule only".
+var editingRuleBlameSources = map[string]struct{}{
+	model.PolicySimulationBlameSourceThisRule:           {},
+	model.PolicySimulationBlameSourceSiblingSaved:       {},
+	model.PolicySimulationBlameSourceNoApplicablePolicy: {},
+}
+
+func filterBlameToEditingRuleScope(blame []model.PolicySimulationBlame, editingRuleName string) []model.PolicySimulationBlame {
+	if len(blame) == 0 {
+		return nil
+	}
+	out := blame[:0:0]
+	for _, b := range blame {
+		if _, ok := editingRuleBlameSources[b.Source]; !ok {
+			continue
+		}
+		// Defensive: when the editing rule's name is known, only keep
+		// blame entries that explicitly target it. The simulator's
+		// contribution restriction already enforces this; this is the
+		// belt-and-suspenders for any edge case where the simulator
+		// emits a this_rule-tagged blame from a different rule.
+		if editingRuleName != "" && b.RuleName != "" && b.RuleName != editingRuleName {
+			continue
+		}
+		out = append(out, b)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func (a *App) AssignAccessControlPolicyToChannels(rctx request.CTX, parentID string, channelIDs []string) ([]*model.AccessControlPolicy, *model.AppError) {
@@ -680,10 +1032,15 @@ func (a *App) ValidateExpressionAgainstRequester(rctx request.CTX, expression st
 	return false, nil
 }
 
-// BuildAccessControlSubject creates a fully populated Subject with user attributes and system role
-// for use in AccessEvaluation calls. It also ensures the materialized attribute view is
-// refreshed periodically (at most once per attributeViewRefreshInterval).
-func (a *App) BuildAccessControlSubject(rctx request.CTX, userID string, roles string) (*model.Subject, *model.AppError) {
+// BuildAccessControlSubject creates a fully populated Subject with user attributes and
+// scoped roles for use in AccessEvaluation calls. It also ensures the materialized
+// attribute view is refreshed periodically (at most once per attributeViewRefreshInterval).
+//
+// channelID is optional: when non-empty, the channel-scoped role for the user is resolved
+// from ChannelMember and appended to Subject.ScopedRoles so v0.4 channel resource policy
+// permission rules can match (channel_guest / channel_user / channel_admin). When empty,
+// only the system-scoped role is populated.
+func (a *App) BuildAccessControlSubject(rctx request.CTX, userID string, roles string, channelID string) (*model.Subject, *model.AppError) {
 	a.refreshAttributeViewIfStale(rctx)
 
 	groupID, err := a.CpaGroupID()
@@ -695,24 +1052,137 @@ func (a *App) BuildAccessControlSubject(rctx request.CTX, userID string, roles s
 	if storeErr != nil {
 		var nfErr *store.ErrNotFound
 		if errors.As(storeErr, &nfErr) {
-			return &model.Subject{
+			subject = &model.Subject{
 				ID:         userID,
 				Type:       "user",
-				Role:       roles,
 				Attributes: map[string]any{},
-			}, nil
+			}
+		} else {
+			rctx.Logger().Warn("Failed to get subject for access control subject",
+				mlog.String("user_id", userID),
+				mlog.String("roles", roles),
+				mlog.Err(storeErr),
+			)
+			return nil, model.NewAppError("BuildAccessControlSubject", "app.access_control.build_subject.get_subject.app_error", nil, "", http.StatusInternalServerError).Wrap(storeErr)
 		}
-
-		rctx.Logger().Warn("Failed to get subject for access control subject",
-			mlog.String("user_id", userID),
-			mlog.String("roles", roles),
-			mlog.Err(storeErr),
-		)
-		return nil, model.NewAppError("BuildAccessControlSubject", "app.access_control.build_subject.get_subject.app_error", nil, "", http.StatusInternalServerError).Wrap(storeErr)
 	}
 
 	subject.Role = roles
+	subject.SetScopedRole(model.AccessControlSubjectScopeSystem, ResolveSystemRole(roles))
+	if channelID != "" {
+		channelRole, appErr := a.GetSubjectChannelRole(rctx, userID, channelID)
+		if appErr != nil {
+			// Fail closed: a transient channel-member lookup failure must
+			// not silently produce a subject without a channel-scoped
+			// role — the resource lane evaluator would then evaluate
+			// against an empty role and let the user through any
+			// channel-role-targeted rules. Propagate the error so the
+			// caller treats the build as a denial.
+			rctx.Logger().Warn("Failed to resolve channel-scoped role for ABAC subject; aborting subject build",
+				mlog.String("user_id", userID),
+				mlog.String("channel_id", channelID),
+				mlog.Err(appErr),
+			)
+			return nil, appErr
+		}
+		if channelRole != "" {
+			subject.SetScopedRole(model.AccessControlSubjectScopeChannel, channelRole)
+		}
+	}
+
 	return subject, nil
+}
+
+// GetSubjectChannelRole returns the channel-scoped role identifier
+// (channel_admin / channel_user / channel_guest) for the given user in
+// the given channel.
+//
+// Resolution order:
+//  1. Look up ChannelMember; map SchemeAdmin → channel_admin, SchemeUser → channel_user,
+//     SchemeGuest → channel_guest.
+//  2. Inspect the Roles tokens on the channel member for the channel role names.
+//
+// Returns ("", nil) when no channel role can be determined — either
+// because the user is not a member of the channel, or because the
+// ChannelMember row exists but is in an inconsistent shape (no scheme
+// flag set and no recognised channel-role token in Roles). Callers
+// (e.g. attachChannelScopedRole, BuildAccessControlSubject) gate on the
+// empty string and skip the channel scope rather than evaluating against
+// a fabricated role. Inconsistent-row cases are logged at WARN with the
+// row's flags and Roles for operator triage.
+func (a *App) GetSubjectChannelRole(rctx request.CTX, userID, channelID string) (string, *model.AppError) {
+	cm, err := a.Srv().Store().Channel().GetMember(rctx, channelID, userID)
+	if err != nil {
+		var nfErr *store.ErrNotFound
+		if errors.As(err, &nfErr) {
+			// Not a member: return an empty role and let the caller
+			// decide what "no resource role" means for them. We used
+			// to fabricate a role from the user's system roles here,
+			// but that synthesised channel-scope information from
+			// data the user has no actual channel membership behind —
+			// callers (e.g. attachChannelScopedRole in file.go) now
+			// gate on the empty string and skip the channel scope
+			// rather than evaluating against a guess.
+			return "", nil
+		}
+		return "", model.NewAppError("GetSubjectChannelRole", "app.access_control.get_channel_role.app_error", nil, "", http.StatusInternalServerError).Wrap(err)
+	}
+
+	switch {
+	case cm.SchemeAdmin:
+		return model.ChannelAdminRoleId, nil
+	case cm.SchemeGuest:
+		return model.ChannelGuestRoleId, nil
+	case cm.SchemeUser:
+		return model.ChannelUserRoleId, nil
+	}
+
+	for token := range strings.FieldsSeq(cm.Roles) {
+		switch token {
+		case model.ChannelAdminRoleId, model.ChannelUserRoleId, model.ChannelGuestRoleId:
+			return token, nil
+		}
+	}
+
+	// ChannelMember row exists but neither the scheme flags nor the
+	// Roles tokens identify a recognised channel role. This shouldn't
+	// happen on healthy data — schemes set SchemeUser by default, and
+	// pre-scheme rows still carry channel_user / channel_admin /
+	// channel_guest tokens. We used to fall back to guessing from the
+	// user's system roles here, but that fabricated channel-scope
+	// information from system-scope data and silently masked the
+	// underlying inconsistency. Returning "" makes the caller skip the
+	// channel scope (same as the not-a-member path) and the WARN log
+	// surfaces the row state so operators can investigate.
+	rctx.Logger().Warn(
+		"Channel member exists but channel role could not be resolved; treating as no channel scope",
+		mlog.String("user_id", userID),
+		mlog.String("channel_id", channelID),
+		mlog.String("roles", cm.Roles),
+		mlog.Bool("scheme_admin", cm.SchemeAdmin),
+		mlog.Bool("scheme_user", cm.SchemeUser),
+		mlog.Bool("scheme_guest", cm.SchemeGuest),
+	)
+	return "", nil
+}
+
+// ResolveSystemRole returns the highest-precedence base system role token
+// from a space-separated roles string. The check order is deterministic:
+// system_admin > system_guest > system_user. Custom/admin-managed roles
+// without a recognised base default to system_user so the permission-policy
+// lane is never silently skipped.
+func ResolveSystemRole(roles string) string {
+	tokens := strings.Fields(roles)
+	if slices.Contains(tokens, model.SystemAdminRoleId) {
+		return model.SystemAdminRoleId
+	}
+	if slices.Contains(tokens, model.SystemGuestRoleId) {
+		return model.SystemGuestRoleId
+	}
+	if slices.Contains(tokens, model.SystemUserRoleId) {
+		return model.SystemUserRoleId
+	}
+	return model.SystemUserRoleId
 }
 
 // refreshAttributeViewIfStale refreshes the materialized AttributeView if the last
