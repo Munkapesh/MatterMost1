@@ -570,7 +570,7 @@
       operationId: TestFileStoreConnection
       requestBody:
         description: Mattermost configuration
-        required: true
+        required: false
         content:
           application/json:
             schema:
