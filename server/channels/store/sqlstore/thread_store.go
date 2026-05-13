@@ -1149,3 +1149,15 @@ func (s *SqlThreadStore) UpdateTeamIdForChannelThreads(channelId, teamId string)
 
 	return nil
 }
+
+func (s *SqlThreadStore) CreateThreadForPageComment(thread *model.Thread) error {
+	query := s.getQueryBuilder().
+		Insert("Threads").
+		Columns("PostId", "ChannelId", "ReplyCount", "LastReplyAt", "Participants", "ThreadTeamId").
+		Values(thread.PostId, thread.ChannelId, thread.ReplyCount, thread.LastReplyAt, thread.Participants, thread.TeamId).
+		Suffix("ON CONFLICT (PostId) DO NOTHING")
+	if _, err := s.GetMaster().ExecBuilder(query); err != nil {
+		return errors.Wrap(err, "failed to insert thread entry for page comment")
+	}
+	return nil
+}

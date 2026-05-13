@@ -52,6 +52,7 @@ func (api *API) InitPost() {
 	api.BaseRoutes.Post.Handle("/move", api.APISessionRequired(moveThread)).Methods(http.MethodPost)
 
 	api.BaseRoutes.Posts.Handle("/rewrite", api.APISessionRequired(rewriteMessage)).Methods(http.MethodPost)
+
 	api.BaseRoutes.Post.Handle("/reveal", api.APISessionRequired(revealPost)).Methods(http.MethodGet)
 	api.BaseRoutes.Post.Handle("/burn", api.APISessionRequired(burnPost)).Methods(http.MethodDelete)
 }
@@ -87,6 +88,13 @@ func createPostChecks(where string, c *Context, post *model.Post) {
 
 	postCardTypeCheckWithContext(where, c, post.Type)
 	if c.Err != nil {
+		return
+	}
+
+	// Pages must be created via the wiki API (POST /wikis/{wiki_id}/pages), not via the
+	// generic posts endpoint.  Reject any attempt to smuggle a page through createPost.
+	if app.IsPagePost(post) {
+		c.Err = model.NewAppError(where, "api.post.not_a_post.app_error", nil, "use POST /wikis/{wiki_id}/pages", http.StatusBadRequest)
 		return
 	}
 
@@ -613,6 +621,15 @@ func getPostsByIds(c *Context, w http.ResponseWriter, r *http.Request) {
 
 	postsList, firstInaccessiblePostTime, appErr := c.App.GetPostsByIds(postIDs)
 	if appErr != nil {
+		// GetPostsByIds returns ErrNotFound (→ 404) when zero accessible posts are found —
+		// either all IDs were wiki-filtered or none existed. Both cases are valid empty-list
+		// responses for a "give me what you can access" endpoint: return 200 + [].
+		if appErr.StatusCode == http.StatusNotFound && appErr.Id == "app.post.get.app_error" {
+			if err := json.NewEncoder(w).Encode([]*model.Post{}); err != nil {
+				c.Logger.Warn("Error while writing response", mlog.Err(err))
+			}
+			return
+		}
 		c.Err = appErr
 		return
 	}
@@ -641,6 +658,10 @@ func getPostsByIds(c *Context, w http.ResponseWriter, r *http.Request) {
 
 		hasPermission, isMemberForCurrentPost := c.App.SessionHasPermissionToReadChannel(c.AppContext, *c.AppContext.Session(), channel)
 		if !hasPermission {
+			continue
+		}
+
+		if app.IsPagePost(post) {
 			continue
 		}
 
@@ -674,11 +695,13 @@ func getEditHistoryForPost(c *Context, w http.ResponseWriter, r *http.Request) {
 
 	originalPost, err := c.App.GetSinglePost(c.AppContext, c.Params.PostId, false)
 	if err != nil {
-		c.SetPermissionError(model.PermissionEditPost)
+		c.Err = err
 		return
 	}
 
-	ok, isMember := c.App.SessionHasPermissionToChannel(c.AppContext, *c.AppContext.Session(), originalPost.ChannelId, model.PermissionEditPost)
+	var isMember bool
+	var ok bool
+	ok, isMember = c.App.SessionHasPermissionToChannel(c.AppContext, *c.AppContext.Session(), originalPost.ChannelId, model.PermissionEditPost)
 	if !ok {
 		c.SetPermissionError(model.PermissionEditPost)
 		return
@@ -744,6 +767,23 @@ func deletePost(c *Context, w http.ResponseWriter, _ *http.Request) {
 	auditRec.AddEventObjectType("post")
 
 	switch {
+	case app.IsPagePost(post):
+		c.Err = model.NewAppError("deletePost", "api.post.not_a_post.app_error", nil, "use DELETE /wikis/{wiki_id}/pages/{page_id}", http.StatusNotFound)
+		return
+	case post.Type == model.PostTypePageMention:
+		c.Err = model.NewAppError("deletePost", "api.post.not_a_post.app_error", nil, "use wiki API for page_mention operations", http.StatusNotFound)
+		return
+	case app.IsPageComment(post):
+		if !c.CheckPageCommentPermission(post, app.PageCommentOperationDelete) {
+			return
+		}
+		if delErr := c.App.DeletePageComment(c.AppContext, post, nil, nil); delErr != nil {
+			c.Err = delErr
+			return
+		}
+		auditRec.Success()
+		ReturnStatusOK(w)
+		return
 	case c.AppContext.Session().UserId == post.UserId:
 		if ok, _ := c.App.SessionHasPermissionToChannel(c.AppContext, *c.AppContext.Session(), post.ChannelId, model.PermissionDeletePost); !ok {
 			c.SetPermissionError(model.PermissionDeletePost)
@@ -1058,11 +1098,13 @@ func updatePost(c *Context, w http.ResponseWriter, r *http.Request) {
 
 	originalPost, err := c.App.GetSinglePost(c.AppContext, c.Params.PostId, false)
 	if err != nil {
-		c.SetPermissionError(model.PermissionEditPost)
+		c.Err = err
 		return
 	}
 
-	ok, isMember := c.App.SessionHasPermissionToChannel(c.AppContext, *c.AppContext.Session(), originalPost.ChannelId, model.PermissionEditPost)
+	var isMember bool
+	var ok bool
+	ok, isMember = c.App.SessionHasPermissionToChannel(c.AppContext, *c.AppContext.Session(), originalPost.ChannelId, model.PermissionEditPost)
 	if !ok {
 		c.SetPermissionError(model.PermissionEditPost)
 		return
@@ -1178,7 +1220,7 @@ func patchPost(c *Context, w http.ResponseWriter, r *http.Request) {
 
 	originalPost, err := c.App.GetSinglePost(c.AppContext, c.Params.PostId, false)
 	if err != nil {
-		c.SetPermissionError(model.PermissionEditPost)
+		c.Err = err
 		return
 	}
 
@@ -1215,7 +1257,7 @@ func patchPost(c *Context, w http.ResponseWriter, r *http.Request) {
 func postPatchChecks(c *Context, auditRec *model.AuditRecord, patch *model.PostPatch) bool {
 	originalPost, err := c.App.GetSinglePost(c.AppContext, c.Params.PostId, false)
 	if err != nil {
-		c.SetPermissionError(model.PermissionEditPost)
+		c.SetPostNotFoundError()
 		return false
 	}
 	auditRec.AddEventPriorState(originalPost)
@@ -1232,7 +1274,9 @@ func postPatchChecks(c *Context, auditRec *model.AuditRecord, patch *model.PostP
 		permission = model.PermissionEditOthersPosts
 	}
 
-	ok, isMember := c.App.SessionHasPermissionToChannel(c.AppContext, *c.AppContext.Session(), originalPost.ChannelId, permission)
+	var isMember bool
+	var ok bool
+	ok, isMember = c.App.SessionHasPermissionToChannel(c.AppContext, *c.AppContext.Session(), originalPost.ChannelId, permission)
 	if !ok {
 		c.SetPermissionError(permission)
 		return false
@@ -1266,7 +1310,7 @@ func setPostUnread(c *Context, w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if ok, _ := c.App.SessionHasPermissionToReadPost(c.AppContext, *c.AppContext.Session(), c.Params.PostId); !ok {
-		c.SetPermissionError(model.PermissionReadChannelContent)
+		c.SetPostNotFoundError()
 		return
 	}
 
@@ -1291,7 +1335,7 @@ func setPostReminder(c *Context, w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if ok, _ := c.App.SessionHasPermissionToReadPost(c.AppContext, *c.AppContext.Session(), c.Params.PostId); !ok {
-		c.SetPermissionError(model.PermissionReadChannelContent)
+		c.SetPostNotFoundError()
 		return
 	}
 
@@ -1322,9 +1366,10 @@ func saveIsPinnedPost(c *Context, w http.ResponseWriter, isPinned bool) {
 
 	post, err := c.App.GetSinglePost(c.AppContext, c.Params.PostId, false)
 	if err != nil {
-		c.SetPermissionError(model.PermissionReadChannelContent)
+		c.Err = err
 		return
 	}
+
 	auditRec.AddEventPriorState(post)
 	auditRec.AddEventObjectType("post")
 
@@ -1402,7 +1447,7 @@ func acknowledgePost(c *Context, w http.ResponseWriter, r *http.Request) {
 	}
 
 	if ok, _ := c.App.SessionHasPermissionToReadPost(c.AppContext, *c.AppContext.Session(), c.Params.PostId); !ok {
-		c.SetPermissionError(model.PermissionReadChannelContent)
+		c.SetPostNotFoundError()
 		return
 	}
 
@@ -1441,13 +1486,7 @@ func unacknowledgePost(c *Context, w http.ResponseWriter, r *http.Request) {
 	}
 
 	if ok, _ := c.App.SessionHasPermissionToReadPost(c.AppContext, *c.AppContext.Session(), c.Params.PostId); !ok {
-		c.SetPermissionError(model.PermissionReadChannelContent)
-		return
-	}
-
-	_, err := c.App.GetSinglePost(c.AppContext, c.Params.PostId, false)
-	if err != nil {
-		c.Err = err
+		c.SetPostNotFoundError()
 		return
 	}
 
@@ -1546,15 +1585,15 @@ func getFileInfosForPost(c *Context, w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ok, isMember := c.App.SessionHasPermissionToReadPost(c.AppContext, *c.AppContext.Session(), c.Params.PostId)
-	if !ok {
-		c.SetPermissionError(model.PermissionReadChannelContent)
-		return
-	}
-
 	includeDeleted, _ := strconv.ParseBool(r.URL.Query().Get("include_deleted"))
 	if includeDeleted && !c.App.SessionHasPermissionTo(*c.AppContext.Session(), model.PermissionManageSystem) {
 		c.SetPermissionError(model.PermissionManageSystem)
+		return
+	}
+
+	ok, isMember := c.App.SessionHasPermissionToReadPost(c.AppContext, *c.AppContext.Session(), c.Params.PostId)
+	if !ok {
+		c.SetPostNotFoundError()
 		return
 	}
 
@@ -1714,6 +1753,30 @@ func restorePostVersion(c *Context, w http.ResponseWriter, r *http.Request) {
 	toRestorePost, err := c.App.GetSinglePost(c.AppContext, restoreVersionId, true)
 	if err != nil {
 		c.SetPermissionError(model.PermissionEditPost)
+		return
+	}
+
+	if app.IsPagePost(toRestorePost) {
+		// Pages enforce edit permission via the page permission system, not
+		// post-author equality (so any channel member with edit can restore).
+		currentPage, getErr := c.App.GetSinglePost(c.AppContext, c.Params.PostId, false)
+		if getErr != nil {
+			c.Err = getErr
+			return
+		}
+		if !c.CheckPagePermission(currentPage, app.PageOperationEdit) {
+			return
+		}
+		updatedPost, _, restoreErr := c.App.RestorePostVersion(c.AppContext, c.AppContext.Session().UserId, c.Params.PostId, restoreVersionId)
+		if restoreErr != nil {
+			c.Err = restoreErr
+			return
+		}
+		auditRec.Success()
+		auditRec.AddEventResultState(updatedPost)
+		if err := updatedPost.EncodeJSON(w); err != nil {
+			c.Logger.Warn("Error while writing response", mlog.Err(err))
+		}
 		return
 	}
 
