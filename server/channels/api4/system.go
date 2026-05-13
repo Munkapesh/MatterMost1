@@ -47,7 +47,9 @@ func (api *API) InitSystem() {
 	api.BaseRoutes.APIRoot.Handle("/notifications/test", api.APISessionRequired(testNotifications)).Methods(http.MethodPost)
 	api.BaseRoutes.APIRoot.Handle("/email/test", api.APISessionRequired(testEmail)).Methods(http.MethodPost)
 	api.BaseRoutes.APIRoot.Handle("/site_url/test", api.APISessionRequired(testSiteURL)).Methods(http.MethodPost)
-	api.BaseRoutes.APIRoot.Handle("/file/s3_test", api.APISessionRequired(testS3)).Methods(http.MethodPost)
+	api.BaseRoutes.APIRoot.Handle("/file/test", api.APISessionRequired(testFileStore)).Methods(http.MethodPost)
+	// Deprecated: use /file/test instead. Kept as a thin compatibility wrapper.
+	api.BaseRoutes.APIRoot.Handle("/file/s3_test", api.APISessionRequired(testFileStore)).Methods(http.MethodPost)
 	api.BaseRoutes.APIRoot.Handle("/database/recycle", api.APISessionRequired(databaseRecycle)).Methods(http.MethodPost)
 	api.BaseRoutes.APIRoot.Handle("/caches/invalidate", api.APISessionRequired(invalidateCaches)).Methods(http.MethodPost)
 
@@ -560,7 +562,7 @@ func getSupportedTimezones(c *Context, w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func testS3(c *Context, w http.ResponseWriter, r *http.Request) {
+func testFileStore(c *Context, w http.ResponseWriter, r *http.Request) {
 	var cfg *model.Config
 	err := json.NewDecoder(r.Body).Decode(&cfg)
 	if err != nil {
@@ -571,27 +573,58 @@ func testS3(c *Context, w http.ResponseWriter, r *http.Request) {
 	}
 
 	if checkHasNilFields(&cfg.FileSettings) {
-		c.Err = model.NewAppError("testS3", "api.file.test_connection_s3_settings_nil.app_error", nil, "", http.StatusBadRequest)
+		c.Err = model.NewAppError("testFileStore", "api.file.test_connection_settings_nil.app_error", nil, "", http.StatusBadRequest)
 		return
 	}
 
+	// PermissionTestS3 is kept for backwards compatibility — it was named after
+	// the only supported test endpoint at the time it was introduced. The new
+	// /file/test endpoint is backend-agnostic but reuses the same permission to
+	// avoid a role migration.
 	if !c.App.SessionHasPermissionTo(*c.AppContext.Session(), model.PermissionTestS3) {
 		c.SetPermissionError(model.PermissionTestS3)
 		return
 	}
 
-	appErr := c.App.CheckMandatoryS3Fields(&cfg.FileSettings)
-	if appErr != nil {
-		c.Err = appErr
-		return
+	// Validate mandatory fields per driver. TestFileStoreConnectionWithConfig
+	// will catch missing fields by failing to construct the backend, but a
+	// dedicated validation step lets us surface a clearer error.
+	driver := ""
+	if cfg.FileSettings.DriverName != nil {
+		driver = *cfg.FileSettings.DriverName
+	}
+	switch driver {
+	case model.ImageDriverS3:
+		if appErr := c.App.CheckMandatoryS3Fields(&cfg.FileSettings); appErr != nil {
+			c.Err = appErr
+			return
+		}
+	case model.ImageDriverAzure:
+		if appErr := c.App.CheckMandatoryAzureFields(&cfg.FileSettings); appErr != nil {
+			c.Err = appErr
+			return
+		}
 	}
 
-	if *cfg.FileSettings.AmazonS3SecretAccessKey == model.FakeSetting {
-		cfg.FileSettings.AmazonS3SecretAccessKey = c.App.Config().FileSettings.AmazonS3SecretAccessKey
+	// Restore FakeSetting placeholders for the backend's secret(s) from the
+	// running config. Sanitize() masks these when the config is read out, so a
+	// client editing the admin UI and clicking Test Connection without
+	// re-entering the secret would otherwise send the placeholder back.
+	running := c.App.Config().FileSettings
+	if cfg.FileSettings.AmazonS3SecretAccessKey != nil && *cfg.FileSettings.AmazonS3SecretAccessKey == model.FakeSetting {
+		cfg.FileSettings.AmazonS3SecretAccessKey = running.AmazonS3SecretAccessKey
+	}
+	if cfg.FileSettings.ExportAmazonS3SecretAccessKey != nil && *cfg.FileSettings.ExportAmazonS3SecretAccessKey == model.FakeSetting {
+		cfg.FileSettings.ExportAmazonS3SecretAccessKey = running.ExportAmazonS3SecretAccessKey
+	}
+	if cfg.FileSettings.AzureAccessKey != nil && *cfg.FileSettings.AzureAccessKey == model.FakeSetting {
+		cfg.FileSettings.AzureAccessKey = running.AzureAccessKey
+	}
+	if cfg.FileSettings.ExportAzureAccessKey != nil && *cfg.FileSettings.ExportAzureAccessKey == model.FakeSetting {
+		cfg.FileSettings.ExportAzureAccessKey = running.ExportAzureAccessKey
 	}
 
-	appErr = c.App.TestFileStoreConnectionWithConfig(&cfg.FileSettings)
-	if appErr != nil {
+	if appErr := c.App.TestFileStoreConnectionWithConfig(&cfg.FileSettings); appErr != nil {
 		c.Err = appErr
 		return
 	}
