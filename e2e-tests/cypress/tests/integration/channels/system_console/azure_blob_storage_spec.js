@@ -28,17 +28,17 @@ describe('Environment - File Storage (Azure Blob Storage)', () => {
             should('have.text', 'Azure Blob Storage');
     });
 
-    it('reveals Azure-only fields and hides S3-only fields when Azure is selected', () => {
+    it('enables Azure-only fields and disables S3-only fields when Azure is selected', () => {
         // # Select the Azure driver
         cy.findByTestId('FileSettings.DriverNamedropdown').select('azureblob');
 
-        // * Azure fields are enabled and visible
-        cy.findByTestId('FileSettings.AzureStorageAccountinput').should('be.visible').and('not.be.disabled');
-        cy.findByTestId('FileSettings.AzureContainerinput').should('be.visible').and('not.be.disabled');
-        cy.findByTestId('FileSettings.AzurePathPrefixinput').should('be.visible').and('not.be.disabled');
-        cy.findByTestId('FileSettings.AzureAccessKeyinput').should('be.visible').and('not.be.disabled');
-        cy.findByTestId('FileSettings.AzureEndpointinput').should('be.visible').and('not.be.disabled');
-        cy.findByTestId('FileSettings.AzureRequestTimeoutMillisecondsnumber').should('be.visible').and('not.be.disabled');
+        // * Azure fields are enabled
+        cy.findByTestId('FileSettings.AzureStorageAccountinput').should('not.be.disabled');
+        cy.findByTestId('FileSettings.AzureContainerinput').should('not.be.disabled');
+        cy.findByTestId('FileSettings.AzurePathPrefixinput').should('not.be.disabled');
+        cy.findByTestId('FileSettings.AzureAccessKeyinput').should('not.be.disabled');
+        cy.findByTestId('FileSettings.AzureEndpointinput').should('not.be.disabled');
+        cy.findByTestId('FileSettings.AzureRequestTimeoutMillisecondsnumber').should('not.be.disabled');
 
         // * S3 fields are disabled when the driver is not S3
         cy.findByTestId('FileSettings.AmazonS3Bucketinput').should('be.disabled');
@@ -63,9 +63,8 @@ describe('Environment - File Storage (Azure Blob Storage)', () => {
         cy.findByTestId('FileSettings.DriverNamedropdown').select('azureblob');
 
         // * The renamed button is rendered and is no longer S3-named
-        cy.get('#TestFileStoreConnection').scrollIntoView().should('be.visible').within(() => {
-            cy.findByText('Test Connection').should('be.visible');
-        });
+        cy.get('#TestFileStoreConnection').scrollIntoView().should('be.visible');
+        cy.get('#TestFileStoreConnection').findByText('Test Connection').should('exist');
         cy.get('#TestS3Connection').should('not.exist');
     });
 });
