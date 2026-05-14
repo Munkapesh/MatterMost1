@@ -4,7 +4,7 @@
 import {expect, test} from '@mattermost/playwright-lib';
 
 test('/login accessibility quick check', async ({pw, axe}) => {
-    // Set up the page not to redirect to the landing page
+    // Set up the page not to redirect to the landing page [test only]
     await pw.hasSeenLandingPage();
 
     // # Go to login page
