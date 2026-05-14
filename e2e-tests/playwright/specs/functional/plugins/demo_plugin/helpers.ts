@@ -4,13 +4,40 @@
 import type {Page} from '@playwright/test';
 import {Client4, ClientError} from '@mattermost/client';
 
-import {mergeWithOnPremServerConfig} from '@mattermost/playwright-lib';
+import {expect, mergeWithOnPremServerConfig} from '@mattermost/playwright-lib';
 
 const DEMO_PLUGIN_ID = 'com.mattermost.demo-plugin';
 const DEMO_PLUGIN_URL =
     'https://github.com/mattermost/mattermost-plugin-demo/releases/download/v0.11.0/mattermost-plugin-demo-v0.11.0.tar.gz';
 
 export {DEMO_PLUGIN_ID, DEMO_PLUGIN_URL};
+
+// Repeated in all Root Modal tests — avoids duplicating the long trigger string
+const ROOT_MODAL_TRIGGER_TEXT = 'You have triggered the root component of the demo plugin.';
+
+/**
+ * Asserts the Root Modal is visible with its 3 base lines.
+ * Pass elementClicked to also assert the "Element clicked in the menu: X" line.
+ * Note: "Element clicked in the menu: " and the item name render in separate <span> elements,
+ * so they are asserted individually.
+ */
+export async function assertRootModal(page: Page, elementClicked?: string): Promise<void> {
+    await expect(page.getByText(ROOT_MODAL_TRIGGER_TEXT, {exact: true})).toBeVisible();
+    await expect(page.getByText('Click anywhere to close.', {exact: true})).toBeVisible();
+    await expect(page.getByText('This is the English String', {exact: true})).toBeVisible();
+    if (elementClicked) {
+        await expect(page.getByText(/Element clicked in the menu:/)).toBeVisible();
+        await expect(page.getByText(elementClicked, {exact: true})).toBeVisible();
+    }
+}
+
+/**
+ * Closes the Root Modal by clicking its trigger text and verifies it is gone.
+ */
+export async function closeRootModal(page: Page): Promise<void> {
+    await page.getByText(ROOT_MODAL_TRIGGER_TEXT).click();
+    await expect(page.getByText(ROOT_MODAL_TRIGGER_TEXT)).not.toBeVisible();
+}
 
 /**
  * Run `send` (typically fill slash command + click Send) while waiting for
