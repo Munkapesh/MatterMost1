@@ -120,6 +120,9 @@ type FeatureFlags struct {
 
 	// ManagedChannelCategories enables server-side managed sidebar category enforcement (Enterprise).
 	ManagedChannelCategories bool
+
+	// Enable Mobile Ephemeral Mode for controlling data persistence on mobile devices
+	MobileEphemeralMode bool
 }
 
 func (f *FeatureFlags) SetDefaults() {
@@ -176,6 +179,8 @@ func (f *FeatureFlags) SetDefaults() {
 	f.AggregatePluginMetrics = false
 
 	f.ManagedChannelCategories = false
+
+	f.MobileEphemeralMode = false
 }
 
 // ToMap returns the feature flags as a map[string]string
